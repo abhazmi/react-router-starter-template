@@ -120,6 +120,11 @@ export function encodeX265(
       "-i", input,
       "-map", "0:v:0",
       ...(opts.mute ? ["-an"] : ["-map", "0:a:0?", "-c:a", "copy"]),
+      // Always limited ("tv") range, like SHANAB's output (x265 range=0). Full-range
+      // sources (CapCut exports, screen recordings) otherwise stay full range, and
+      // the QuickTime nclc colour box can't say so: players then show them darker.
+      "-vf", "scale=out_range=tv,format=pix_fmts=yuv420p|yuv420p10le",
+      "-color_range", "tv",
       "-c:v", "libx265",
       "-preset", "fast",
       "-tune", "zerolatency",
