@@ -1,7 +1,9 @@
 // Prepares a video for TikTok in the browser. Two outputs:
 //
-// - "max": the FFmpeg + x265 CRF 18 command SHANAB MAX files are made with
-//   (see x265.ts). Slow, since x265 runs in WebAssembly, but high quality.
+// - "max": the route SHANAB MAX describes for original camera files: the HEVC
+//   picture is copied without re-encoding (resolution, 59.94/60 fps, HDR and
+//   Dolby Vision samples kept), the audio becomes AAC 48 kHz, the MP4 is written
+//   with faststart, and the audio-clone rewrite is applied (see audioclone.ts).
 // - "light": a smaller re-encoded copy (H.264, at most 1080p / 60 fps). It is a
 //   separate option, and is refused if it isn't smaller.
 //
@@ -56,12 +58,20 @@ export async function readVideoInfo(file: File): Promise<VideoInfo> {
   }
 }
 
-/** Whether the max-quality output can be made from this source. */
+const RECORD_HINT = "صوّر بكاميرا الآيفون بإعداد «كفاءة عالية» و«60 إطار/ثانية».";
+
+/** Whether the max-quality output can be made from this source (SHANAB's own limits). */
 export function maxEligibility(info: VideoInfo): Eligibility {
+  if (info.codec !== "hevc") {
+    return { ok: false, reason: `المقطع ${codecName(info.codec)}، والجودة القصوى تحتاج HEVC أصلي من الكاميرا. ${RECORD_HINT}` };
+  }
   const long = Math.max(info.width, info.height);
   const short = Math.min(info.width, info.height);
-  if (long > 3840 || short > 2160) return { ok: false, reason: "الدقة أعلى من 4K. جرّب «نسخة أخف»." };
-  if (info.fps > 61) return { ok: false, reason: `المقطع ${Math.round(info.fps)} فريم، والحد 60. جرّب «نسخة أخف».` };
+  if (long > 3840 || short > 2160) return { ok: false, reason: "الدقة أعلى من 4K." };
+  if (info.fps < 59 || info.fps > 61) {
+    return { ok: false, reason: `المقطع ${Math.round(info.fps)} فريم، والجودة القصوى تحتاج 60 فريم. ${RECORD_HINT}` };
+  }
+  if (!info.hasAudio) return { ok: false, reason: "المقطع بدون صوت، والجودة القصوى تحتاج مسار صوت." };
   if (info.duration > 600) return { ok: false, reason: "المقطع أطول من 10 دقائق. قصّه وجرّب مرة ثانية." };
   return { ok: true };
 }
@@ -87,8 +97,8 @@ export type Result = {
   height: number;
   fps: number;
   codec: string;
-  /** How the video was made: x265 in WebAssembly, or the lighter WebCodecs copy. */
-  video: "x265" | "light";
+  /** How the video was made: copied HEVC (max), or the lighter WebCodecs re-encode. */
+  video: "copy" | "light";
 };
 
 export type Job = { promise: Promise<Result>; cancel: () => void };
@@ -100,8 +110,6 @@ export class PrepareError extends Error {
     public code:
       | "NOT_ELIGIBLE"
       | "NO_ENCODER"
-      | "ENGINE_LOAD"
-      | "TOO_BIG"
       | "UNDECODABLE"
       | "NOT_SMALLER"
       | "INVALID"
@@ -122,7 +130,7 @@ export function prepareForTikTok(
   onProgress: (p: number) => void,
   onPhase: (p: Phase) => void = () => {},
 ): Job {
-  if (mode === "max") return prepareMax(file, info, opts, onProgress, onPhase);
+  if (mode === "max") return prepareMax(file, info, onProgress, onPhase);
 
   let cancelRequested = false;
   let conversion: { cancel: () => Promise<void> } | null = null;
@@ -218,51 +226,77 @@ export function prepareForTikTok(
 function prepareMax(
   file: File,
   info: VideoInfo,
-  opts: { mute: boolean },
   onProgress: (p: number) => void,
   onPhase: (p: Phase) => void,
 ): Job {
-  const e = maxEligibility(info);
-  if (!e.ok) {
-    return { promise: Promise.reject(new PrepareError("NOT_ELIGIBLE", e.reason)), cancel: () => {} };
-  }
-  let inner: { cancel: () => void } | null = null;
   let canceled = false;
+  let conversion: { cancel: () => Promise<void> } | null = null;
   const promise = (async (): Promise<Result> => {
-    const { encodeX265, X265Error } = await import("./x265");
-    if (canceled) throw new PrepareError("CANCELED");
-    const job = encodeX265(
-      file,
-      { mute: opts.mute, duration: info.duration, expectedBytes: info.size },
-      onProgress,
-      onPhase,
-    );
-    inner = job;
-    try {
-      const bytes = await job.promise;
-      return {
-        blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "video/mp4" }),
-        width: info.width,
-        height: info.height,
-        fps: exactFps(info.fps),
-        codec: "HEVC (x265)",
-        video: "x265",
-      };
-    } catch (err) {
-      if (err instanceof X265Error) {
-        if (err.code === "CANCELED") throw new PrepareError("CANCELED");
-        if (err.code === "LOAD") throw new PrepareError("ENGINE_LOAD", err.message);
-        if (err.code === "NOT_ISOLATED" || err.code === "NO_MEMORY") throw new PrepareError("ENGINE_LOAD", err.code);
-        if (err.code === "TOO_BIG") throw new PrepareError("TOO_BIG", err.message);
-      }
-      throw new PrepareError("INVALID", String(err));
+    const e = maxEligibility(info);
+    if (!e.ok) throw new PrepareError("NOT_ELIGIBLE", e.reason);
+    const mb = await import("mediabunny");
+    if (!(await mb.canEncodeAudio("aac", { sampleRate: 48000, numberOfChannels: 2 }))) {
+      const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
+      registerAacEncoder();
     }
+    if (canceled) throw new PrepareError("CANCELED");
+    onPhase("encoding");
+
+    const input = new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
+    const target = new mb.BufferTarget();
+    const output = new mb.Output({ format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }), target });
+    try {
+      const conv = await mb.Conversion.init({
+        input,
+        output,
+        tracks: "primary",
+        video: {}, // copied: no re-encode
+        audio: {
+          codec: "aac",
+          sampleRate: 48000,
+          numberOfChannels: 2,
+          quality: new mb.Quality({ bitrate: 256_000 }),
+          forceTranscode: true,
+        },
+        tags: {},
+        showWarnings: false,
+      });
+      conversion = conv;
+      if (!conv.isValid) {
+        throw new PrepareError("INVALID", conv.discardedTracks.map((t) => t.reason).join(", "));
+      }
+      if (canceled) {
+        await conv.cancel();
+        throw new PrepareError("CANCELED");
+      }
+      conv.onProgress = (p) => onProgress(p * 0.95);
+      await conv.execute();
+    } catch (err) {
+      if (err instanceof mb.ConversionCanceledError || canceled) throw new PrepareError("CANCELED");
+      throw err;
+    } finally {
+      input.dispose();
+    }
+
+    const buffer = target.buffer;
+    if (!buffer) throw new PrepareError("INVALID", "empty output");
+    const { applyAudioClone } = await import("./audioclone");
+    const { bytes } = applyAudioClone(new Uint8Array(buffer));
+    onProgress(1);
+    return {
+      blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "video/mp4" }),
+      width: info.width,
+      height: info.height,
+      fps: exactFps(info.fps),
+      codec: "HEVC (نسخ بدون إعادة ترميز)",
+      video: "copy",
+    };
   })();
   return {
     promise,
     cancel: () => {
       canceled = true;
-      inner?.cancel();
+      void conversion?.cancel();
     },
   };
 }

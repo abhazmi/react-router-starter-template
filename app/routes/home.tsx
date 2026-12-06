@@ -123,12 +123,6 @@ export default function Home() {
       const message =
         code === "NOT_ELIGIBLE"
           ? (e as Error).message
-          : code === "ENGINE_LOAD"
-            ? (e as Error).message === "NO_MEMORY"
-              ? "جهازك ما سمح بالذاكرة اللي يحتاجها محرك الجودة القصوى. أغلق التطبيقات الثانية وجرّب، أو استخدم كمبيوتر."
-              : "ما قدرنا نحمّل محرك الجودة القصوى. حدّث الصفحة وتأكد من الإنترنت، وجرّب Safari أو Chrome محدّث."
-          : code === "TOO_BIG"
-            ? `المقطع كبير على ذاكرة جهازك (المتاح ${(e as Error).message} ميجا). قصّه لمقاطع أقصر أو استخدم كمبيوتر.`
           : code === "NO_ENCODER"
             ? "المتصفح هذا ما يقدر يسوي «نسخة أخف». افتح الصفحة في Safari أو Chrome محدّث."
             : code === "UNDECODABLE"
@@ -164,8 +158,8 @@ export default function Home() {
           <p className="text-xs font-semibold tracking-wider text-[#25f4ee]">استوديو الفيديو على جهازك</p>
           <h1 className="mt-1 text-3xl font-extrabold leading-tight">جودة مقطعك، مثل ما صوّرته.</h1>
           <p className="mt-2 text-sm leading-relaxed text-white/65">
-            جهّز مقطعك لتيك توك من المتصفح بترميز x265 (HEVC) بجودة عالية جدًا، بملف مثل ملفات كاميرا الآيفون،
-            وبنفس الدقة (لين 4K) والفريمات (لين 60). الفيديو ما يطلع من جهازك.
+            جهّز مقطع كاميرا الآيفون لتيك توك بدون إعادة ترميز: نفس الصورة بالضبط (لين 4K و60 فريم وHDR)،
+            بملف مجهّز للرفع. يخلص في ثواني، والفيديو ما يطلع من جهازك.
           </p>
           <ol className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
             {["اختر مقطعك من «الملفات»", "نفحص توافقه", "احفظه وارفعه من المتصفح"].map((t, i) => (
@@ -242,10 +236,9 @@ export default function Home() {
               <span className="rounded bg-[#25f4ee] px-1.5 py-0.5 text-[10px] text-black">الخيار الرئيسي</span>
             </p>
             <p className="mt-1 text-xs leading-relaxed text-white/65">
-              يرمّز الفيديو بـ x265 بجودة CRF 18 (عالية جدًا)، بنفس الدقة والفريمات والتوقيت، داخل ملف مرتّب مثل
-              ملفات كاميرا الآيفون. <b>يأخذ وقت</b>: تقريبًا 5 إلى 20 دقيقة لكل دقيقة فيديو حسب جهازك،
-              والكمبيوتر أسرع من الجوال.
-              ما يكبّر مقطعًا أصغر إلى 4K.
+              ينسخ صورة HEVC الأصلية بدون أي إعادة ترميز (يحافظ على الدقة و60 فريم وHDR)، ويجهّز الصوت AAC
+              48 kHz بمسارين داخل ملف MP4، مثل مسار شنب. يحتاج مقطع أصلي من كاميرا الآيفون بإعداد «كفاءة
+              عالية» و«60 إطار/ثانية» (الإعدادات ← الكاميرا).
             </p>
             <p
               className={`mt-2 text-xs font-semibold ${
@@ -275,11 +268,11 @@ export default function Home() {
             />
             <Toggle
               id="mute"
-              checked={mute}
-              disabled={busy}
+              checked={mute && light}
+              disabled={busy || !light}
               onChange={setMute}
               title="نسخة بلا صوت"
-              hint="يشيل الصوت من الملف، إذا بتضيف صوت من مكتبة تيك توك."
+              hint="للنسخة الأخف بس. الجودة القصوى تحتاج مسار الصوت."
             />
           </div>
 
@@ -293,9 +286,7 @@ export default function Home() {
               </div>
               <div className="mt-2 flex justify-between text-sm text-white/70">
                 <span>
-                  {stage.phase === "loading"
-                    ? "نحمّل محرك الترميز (حوالي 30 ميجا، أول مرة بس)…"
-                    : `${Math.round(stage.progress * 100)}%`}
+                  {`${Math.round(stage.progress * 100)}%`}
                 </span>
                 <span>
                   {formatDuration((now - stage.startedAt) / 1000)}
