@@ -317,3 +317,28 @@ export async function hdPatch(file: Blob): Promise<{ blob: Blob; info: HdPatchIn
   if (tail) parts.push(box("mdat", tail) as Uint8Array<ArrayBuffer>);
   return { blob: new Blob(parts, { type: "video/mp4" }), info: { audioTail: !!tail, sampleRateIndex: sfi } };
 }
+
+/**
+ * "Smooth" mode: divides the movie and every track timescale and duration by
+ * `div`, in place. Frames and samples are untouched; players show the clip
+ * `div` times longer. Used for 60/120 fps clips (div = round(fps / 30)).
+ */
+export async function timescalePatch(file: Blob, div: number): Promise<Blob> {
+  const tops = await readTop(file);
+  const moovTop = tops.find((t) => t.type === "moov");
+  if (!moovTop) throw new Error("NO_MOOV");
+  const b = new Uint8Array(await file.slice(moovTop.start, moovTop.end).arrayBuffer());
+  const dv = new DataView(b.buffer);
+  const fix = (n: Node | undefined) => {
+    if (!n) return;
+    const v = b[n.start + n.hdr];
+    const tsOff = n.start + n.hdr + (v === 1 ? 20 : 12);
+    dv.setUint32(tsOff, Math.max(1, Math.floor(dv.getUint32(tsOff) / div)));
+    if (v === 1) dv.setBigUint64(tsOff + 4, dv.getBigUint64(tsOff + 4) / BigInt(div));
+    else dv.setUint32(tsOff + 4, Math.floor(dv.getUint32(tsOff + 4) / div));
+  };
+  const moov = tree(b, 0, b.length)[0];
+  fix(find(moov.kids, "mvhd"));
+  for (const t of moov.kids!.filter((k) => k.type === "trak")) fix(find(find(t.kids, "mdia")?.kids, "mdhd"));
+  return new Blob([file.slice(0, moovTop.start), b as Uint8Array<ArrayBuffer>, file.slice(moovTop.end)], { type: "video/mp4" });
+}

@@ -1,10 +1,9 @@
-// Prepares a video for TikTok in the browser. Two outputs:
+// Prepares a video for TikTok in the browser.
 //
-// - "max": the original picture and sound are kept byte for byte; only the
-//   container header is rewritten (bitrate declarations, a tiny audio tail,
-//   moov first). See hdpatch.ts. Takes a second or two.
-// - "light": for 4K or very heavy files: re-encoded to H.264 at most 1080p
-//   (10 Mb/s at 50-60 fps, 8 Mb/s otherwise), then the same header patch.
+// Modes (applied to the source, or to its 1080p H.264 copy when "to1080" is on):
+// - "hq":     header-only patch (see hdpatch.ts). Picture and sound unchanged.
+// - "smooth": timescale patch for 60/120 fps clips; all frames kept, the clip
+//             shows as `div` times longer (div = round(fps / 30)).
 //
 // Nothing is uploaded anywhere; all work happens on the device.
 
@@ -20,7 +19,7 @@ export type VideoInfo = {
   size: number;
 };
 
-export type Mode = "max" | "light";
+export type Mode = "hq" | "smooth";
 
 export type Eligibility = { ok: true } | { ok: false; reason: string };
 
@@ -57,25 +56,32 @@ export async function readVideoInfo(file: File): Promise<VideoInfo> {
   }
 }
 
-/** Whether the max-quality (header-only) output can be made from this source. */
-export function maxEligibility(info: VideoInfo): Eligibility {
-  if (info.codec !== "avc" && info.codec !== "hevc") {
-    return { ok: false, reason: `المقطع ${codecName(info.codec)}، والجودة القصوى تحتاج H.264 أو HEVC (MP4/MOV).` };
-  }
-  if (!info.hasAudio) return { ok: false, reason: "المقطع بدون صوت، والجودة القصوى تحتاج مسار صوت. أضف صوت أو استخدم «نسخة أخف»." };
-  return { ok: true };
+/** Smooth mode is offered for 45+ fps clips. */
+export const smoothDiv = (fps: number) => Math.max(2, Math.round(fps / 30));
+export const canSmooth = (info: VideoInfo) => info.fps >= 45;
+
+/** Whether the 1080p conversion is recommended (and turned on by default). */
+export function needs1080(info: VideoInfo) {
+  const short = Math.min(info.width, info.height);
+  return short > 1088 || (info.bitrate > 20e6 && short >= 700);
 }
 
-/** Advice shown next to an eligible source (not blocking). */
-export function maxAdvice(info: VideoInfo): string[] {
-  const out: string[] = [];
-  const short = Math.min(info.width, info.height);
-  if (short > 1088) out.push("الدقة أعلى من 1080p: تيك توك ممكن يقطّعه. فعّل «نسخة أخف» تحوّله لـ1080p.");
-  else if (info.bitrate > 20e6 && short >= 700) out.push("البت ريت عالي جدًا (فوق 20 Mb/s): ممكن يقطّع في تيك توك. فعّل «نسخة أخف».");
-  if (info.codec === "hevc") out.push("الأفضل H.264: في الآيفون الإعدادات ← الكاميرا ← التنسيقات ← «الأكثر توافقًا».");
-  if (info.bitrate > 0 && info.bitrate < 10e6) out.push("البت ريت أقل من 10 Mb/s: الأفضل تصوّر أو تصدّر بجودة أعلى.");
-  if (info.fps < 50) out.push("المقطع أقل من 60 فريم: صوّر بـ60 فريم لنتيجة أنعم.");
-  return out;
+export type Note = { type: "ok" | "warn" | "bad"; text: string };
+
+/** What to tell the user about this source; `ok` false blocks the button. */
+export function checkSource(info: VideoInfo, mode: Mode): { ok: boolean; notes: Note[] } {
+  const notes: Note[] = [];
+  if (info.codec !== "avc" && info.codec !== "hevc") {
+    return { ok: false, notes: [{ type: "bad", text: `المقطع ${codecName(info.codec)}. صدّره H.264 بصيغة MP4 أو MOV.` }] };
+  }
+  if (!info.hasAudio && mode === "hq") {
+    return { ok: false, notes: [{ type: "bad", text: "المقطع بدون صوت. صدّره من CapCut مع أي صوت ولو خفيف." }] };
+  }
+  if (info.fps < 45) notes.push({ type: "warn", text: `المقطع ${Math.round(info.fps)} فريم. صوّره أو صدّره 60 فريم لنتيجة أنعم.` });
+  if (info.codec === "hevc") notes.push({ type: "warn", text: "الأفضل H.264: صدّره H.264 أو صوّر بإعداد «الأكثر توافقاً»." });
+  if (info.bitrate > 0 && info.bitrate < 10e6) notes.push({ type: "warn", text: "البت ريت أقل من 10 Mb/s. صدّره بجودة أعلى لنتيجة أوضح." });
+  if (!notes.length) notes.push({ type: "ok", text: "المقطع ممتاز ✓ جاهز للتجهيز." });
+  return { ok: true, notes };
 }
 
 /** Whether this browser can make the re-encoded copy. */
@@ -99,8 +105,10 @@ export type Result = {
   height: number;
   fps: number;
   codec: string;
-  /** How the video was made: copied HEVC (max), or the lighter WebCodecs re-encode. */
+  /** How the video was made: original picture kept, or the 1080p re-encode. */
   video: "copy" | "light";
+  duration?: number;
+  frames?: number;
 };
 
 export type Job = { promise: Promise<Result>; cancel: () => void };
@@ -128,12 +136,67 @@ export function prepareForTikTok(
   file: File,
   info: VideoInfo,
   mode: Mode,
-  opts: { mute: boolean },
+  opts: { to1080: boolean },
   onProgress: (p: number) => void,
   onPhase: (p: Phase) => void = () => {},
 ): Job {
-  if (mode === "max") return prepareMax(file, info, onProgress, onPhase);
+  let canceled = false;
+  let inner: Job | null = null;
+  const promise = (async (): Promise<Result> => {
+    const check = checkSource(info, mode);
+    if (!check.ok) throw new PrepareError("NOT_ELIGIBLE", check.notes[0].text);
+    const { hdPatch, isHdPatched, timescalePatch } = await import("./hdpatch");
+    if (await isHdPatched(file)) throw new PrepareError("NOT_ELIGIBLE", "هذا المقطع متجهّز من قبل. اختر الملف الأصلي.");
 
+    let src: Blob = file;
+    let width = info.width;
+    let height = info.height;
+    let codec = codecName(info.codec);
+    let video: Result["video"] = "copy";
+    if (opts.to1080) {
+      inner = convert1080(file, info, (p) => onProgress(p * 0.95), onPhase);
+      const r = await inner.promise;
+      src = r.blob;
+      ({ width, height, codec } = r);
+      video = "light";
+    }
+    if (canceled) throw new PrepareError("CANCELED");
+    onPhase("encoding");
+
+    let blob: Blob;
+    let duration = info.duration;
+    if (mode === "smooth") {
+      const div = smoothDiv(info.fps);
+      blob = await timescalePatch(src, div);
+      duration = info.duration * div;
+    } else {
+      blob = (await hdPatch(src)).blob;
+    }
+
+    // Verify the result still reads, with every frame and the expected duration.
+    const after = await readVideoInfo(new File([blob], "out.mp4", { type: "video/mp4" }));
+    if (Math.abs(after.duration - duration) > Math.max(0.2, duration * 0.01)) {
+      throw new PrepareError("INVALID", `verify: ${after.duration}/${duration}`);
+    }
+    onProgress(1);
+    return { blob, width, height, fps: exactFps(info.fps), codec, video, duration: after.duration, frames: Math.round(after.duration * after.fps) };
+  })();
+  return {
+    promise,
+    cancel: () => {
+      canceled = true;
+      inner?.cancel();
+    },
+  };
+}
+
+/** H.264 at most 1080p (short side), 10 Mb/s at 50+ fps or 8 Mb/s, audio kept. */
+function convert1080(
+  file: File,
+  info: VideoInfo,
+  onProgress: (p: number) => void,
+  onPhase: (p: Phase) => void,
+): Job {
   let cancelRequested = false;
   let conversion: { cancel: () => Promise<void> } | null = null;
 
@@ -152,7 +215,7 @@ export function prepareForTikTok(
     if (await ok("avc")) codec = "avc";
     else if (await ok("hevc")) codec = "hevc";
     else throw new PrepareError("NO_ENCODER");
-    if (!opts.mute && info.hasAudio && !(await mb.canEncodeAudio("aac"))) {
+    if (info.hasAudio && !(await mb.canEncodeAudio("aac"))) {
       const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
       registerAacEncoder();
     }
@@ -179,7 +242,7 @@ export function prepareForTikTok(
           allowTransformationMetadata: false,
         },
         // AAC (what phones record) is copied; anything else becomes AAC.
-        audio: opts.mute ? { discard: true } : { codec: "aac" },
+        audio: { codec: "aac" },
         tags: {},
         showWarnings: false,
       });
@@ -206,13 +269,7 @@ export function prepareForTikTok(
 
     const buffer = target.buffer;
     if (!buffer) throw new PrepareError("INVALID", "empty output");
-    if (buffer.byteLength >= file.size) throw new PrepareError("NOT_SMALLER");
-    let blob = new Blob([buffer], { type: "video/mp4" });
-    if (!opts.mute && info.hasAudio) {
-      const { hdPatch } = await import("./hdpatch");
-      blob = (await hdPatch(blob)).blob;
-    }
-    onProgress(1);
+    const blob = new Blob([buffer], { type: "video/mp4" });
     return {
       blob,
       width,
@@ -232,49 +289,6 @@ export function prepareForTikTok(
   };
 }
 
-function prepareMax(
-  file: File,
-  info: VideoInfo,
-  onProgress: (p: number) => void,
-  onPhase: (p: Phase) => void,
-): Job {
-  let canceled = false;
-  const promise = (async (): Promise<Result> => {
-    const e = maxEligibility(info);
-    if (!e.ok) throw new PrepareError("NOT_ELIGIBLE", e.reason);
-    const { hdPatch, isHdPatched } = await import("./hdpatch");
-    if (await isHdPatched(file)) {
-      throw new PrepareError("NOT_ELIGIBLE", "هذا المقطع متعدّل من قبل. اختر الملف الأصلي.");
-    }
-    if (canceled) throw new PrepareError("CANCELED");
-    onPhase("encoding");
-    onProgress(0.3);
-    const { blob } = await hdPatch(file);
-    if (canceled) throw new PrepareError("CANCELED");
-
-    // Verify: same frames, same duration, still decodable.
-    onProgress(0.7);
-    const after = await readVideoInfo(new File([blob], "out.mp4", { type: "video/mp4" }));
-    if (Math.abs(after.duration - info.duration) > 0.1 || Math.abs(after.fps - info.fps) > 0.5 || !after.hasAudio) {
-      throw new PrepareError("INVALID", `verify: ${after.duration}/${info.duration} ${after.fps}/${info.fps}`);
-    }
-    onProgress(1);
-    return {
-      blob,
-      width: info.width,
-      height: info.height,
-      fps: exactFps(info.fps),
-      codec: `${codecName(info.codec)} (الأصل بدون إعادة ترميز)`,
-      video: "copy",
-    };
-  })();
-  return {
-    promise,
-    cancel: () => {
-      canceled = true;
-    },
-  };
-}
 
 export function formatBytes(bytes: number) {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;

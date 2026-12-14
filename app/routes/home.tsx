@@ -1,30 +1,34 @@
 import { useEffect, useRef, useState } from "react";
 import type { Route } from "./+types/home";
+import "./home.css";
 import {
   PrepareError,
   canMakeLight,
+  canSmooth,
+  checkSource,
   codecName,
   formatBytes,
   formatDuration,
-  maxAdvice,
-  maxEligibility,
+  needs1080,
   prepareForTikTok,
   readVideoInfo,
+  smoothDiv,
   type Job,
-  type Phase,
+  type Mode,
   type Result,
   type VideoInfo,
 } from "../tiktok/encoder";
 
+const UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=webapp";
+
 export function meta({}: Route.MetaArgs) {
   return [
-    { title: "تيك توك HD — جهّز مقطعك بأعلى جودة" },
+    { title: "تيك توك HD · ارفع مقطعك على تيك توك بأعلى جودة" },
     {
       name: "description",
-      content:
-        "جهّز مقطعك لتيك توك من المتصفح بدون إعادة ترميز: نفس الصورة والصوت بالضبط، ويتعدّل رأس الملف بس. كل المعالجة على جهازك.",
+      content: "ارفع مقطعك على تيك توك بأعلى جودة — بدون ضغط، ومجاناً. كل شي من جوالك.",
     },
-    { name: "theme-color", content: "#0b0b10" },
+    { name: "theme-color", content: "#010204" },
   ];
 }
 
@@ -32,34 +36,27 @@ type Stage =
   | { kind: "empty" }
   | { kind: "reading" }
   | { kind: "ready"; info: VideoInfo }
-  | { kind: "working"; info: VideoInfo; progress: number; startedAt: number; phase: Phase }
-  | { kind: "done"; info: VideoInfo; result: Result; url: string; seconds: number }
+  | { kind: "working"; info: VideoInfo; progress: number }
+  | { kind: "done"; info: VideoInfo; result: Result; url: string }
   | { kind: "error"; message: string; info?: VideoInfo };
 
-type Device = "iphone" | "android" | "computer";
+type OS = "ios" | "android" | "other";
 
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [stage, setStage] = useState<Stage>({ kind: "empty" });
-  const [light, setLight] = useState(false);
-  const [mute, setMute] = useState(false);
-  const [lightSupported, setLightSupported] = useState(true);
-  const [device, setDevice] = useState<Device>("iphone");
-  const [now, setNow] = useState(Date.now());
+  const [mode, setMode] = useState<Mode>("hq");
+  const [to1080, setTo1080] = useState(false);
+  const [os, setOs] = useState<OS>("other");
+  const [toast, setToast] = useState("");
   const jobRef = useRef<Job | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   useEffect(() => {
-    setLightSupported(canMakeLight());
     const ua = navigator.userAgent;
-    setDevice(/iPhone|iPad/.test(ua) ? "iphone" : /Android/.test(ua) ? "android" : "computer");
+    const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+    setOs(ios ? "ios" : /Android/i.test(ua) ? "android" : "other");
   }, []);
-
-  useEffect(() => {
-    if (stage.kind !== "working") return;
-    const t = setInterval(() => setNow(Date.now()), 500);
-    return () => clearInterval(t);
-  }, [stage.kind]);
 
   // Keep the screen on while working: phones pause the page when the screen locks.
   useEffect(() => {
@@ -75,48 +72,50 @@ export default function Home() {
     return () => URL.revokeObjectURL(stage.url);
   }, [stage]);
 
+  function say(t: string) {
+    setToast(t);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 2600);
+  }
+
   async function pickFile(f: File | undefined) {
     if (!f) return;
     jobRef.current?.cancel();
     setFile(f);
+    setMode("hq");
     setStage({ kind: "reading" });
     try {
-      setStage({ kind: "ready", info: await readVideoInfo(f) });
+      const info = await readVideoInfo(f);
+      setTo1080(needs1080(info) && canMakeLight());
+      setStage({ kind: "ready", info });
     } catch (e) {
       console.error(e);
-      setStage({ kind: "error", message: "ما قدرنا نقرأ هذا الملف. جرّب مقطع MP4 أو MOV أصلي." });
+      setStage({ kind: "error", message: "ما قدرنا نقرأ هذا الملف. اختر مقطع MP4 أو MOV أصلي." });
     }
   }
 
+  function reset() {
+    jobRef.current?.cancel();
+    setFile(null);
+    setStage({ kind: "empty" });
+  }
+
   const info = "info" in stage ? stage.info : undefined;
-  const eligibility = info ? maxEligibility(info) : null;
-  const mode = light ? "light" : "max";
+  const check = info ? checkSource(info, mode) : null;
   const busy = stage.kind === "reading" || stage.kind === "working";
-  const canStart = !!info && !busy && (light ? lightSupported : eligibility?.ok);
+  const smoothOk = !!info && canSmooth(info);
+  const div = info ? smoothDiv(info.fps) : 2;
 
   async function start() {
     if (!file || !info) return;
-    const startedAt = Date.now();
-    setNow(startedAt);
-    setStage({ kind: "working", info, progress: 0, startedAt, phase: "loading" });
-    const job = prepareForTikTok(
-      file,
-      info,
-      mode,
-      { mute },
-      (progress) => setStage((s) => (s.kind === "working" ? { ...s, progress } : s)),
-      (phase) => setStage((s) => (s.kind === "working" ? { ...s, phase } : s)),
+    setStage({ kind: "working", info, progress: 0 });
+    const job = prepareForTikTok(file, info, mode, { to1080 }, (progress) =>
+      setStage((s) => (s.kind === "working" ? { ...s, progress } : s)),
     );
     jobRef.current = job;
     try {
       const result = await job.promise;
-      setStage({
-        kind: "done",
-        info,
-        result,
-        url: URL.createObjectURL(result.blob),
-        seconds: (Date.now() - startedAt) / 1000,
-      });
+      setStage({ kind: "done", info, result, url: URL.createObjectURL(result.blob) });
     } catch (e) {
       console.error(e);
       const code = e instanceof PrepareError ? e.code : null;
@@ -124,431 +123,456 @@ export default function Home() {
       const message =
         code === "NOT_ELIGIBLE"
           ? (e as Error).message
-          : code === "NO_ENCODER"
-            ? "المتصفح هذا ما يقدر يسوي «نسخة أخف». افتح الصفحة في Safari أو Chrome محدّث."
-            : code === "UNDECODABLE"
-              ? "المتصفح ما يقدر يقرأ صيغة هذا المقطع للضغط. استخدم «الجودة القصوى» أو جرّب Safari أو Chrome."
-              : code === "NOT_SMALLER"
-                ? "المقطع مضغوط أصلًا، والنسخة الأخف ما طلعت أصغر منه. استخدم «الجودة القصوى»."
-                : "تعذّر إكمال العملية. أغلق التبويبات الثانية، وتأكد من المساحة، وجرّب مقطعًا أقصر.";
+          : code === "NO_ENCODER" || code === "UNDECODABLE"
+            ? "جهازك ما قدر يحوّل هذا المقطع لـ1080 — صدّره من CapCut بدقة 1080p و60 فريم وجرّب، أو شيل علامة التحويل."
+            : "تعذّر تجهيز المقطع. جرّب مرة ثانية بالملف الأصلي.";
       setStage({ kind: "error", message, info });
     } finally {
       jobRef.current = null;
     }
   }
 
-  const outputName = file ? file.name.replace(/\.[^.]+$/, "") + "_HD.mp4" : "video_HD.mp4";
-  const canShareFiles =
-    typeof navigator !== "undefined" &&
-    typeof navigator.canShare === "function" &&
-    navigator.canShare({ files: [new File([], "x.mp4", { type: "video/mp4" })] });
+  const base = file ? file.name.replace(/\.[^.]+$/, "") : "video";
+  const outputName = `${base}_HD${mode === "smooth" ? div * 30 : ""}.mp4`;
 
-  async function share() {
+  async function save() {
     if (stage.kind !== "done") return;
+    const f = new File([stage.result.blob], outputName, { type: "video/mp4" });
+    if (navigator.canShare?.({ files: [f] })) {
+      try {
+        await navigator.share({ files: [f] });
+        return;
+      } catch (e) {
+        if ((e as Error).name === "AbortError") return;
+      }
+    }
+    const a = document.createElement("a");
+    a.href = stage.url;
+    a.download = outputName;
+    a.click();
+    say("انحفظ ✓");
+  }
+
+  async function copyUrl() {
     try {
-      await navigator.share({ files: [new File([stage.result.blob], outputName, { type: "video/mp4" })] });
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") console.error(e);
+      await navigator.clipboard.writeText(UPLOAD_URL);
+      say("انسخ الرابط ✓");
+    } catch {
+      say(UPLOAD_URL);
     }
   }
 
+  const goText =
+    stage.kind === "reading"
+      ? "جاري الفحص…"
+      : stage.kind === "working"
+        ? `جاري التجهيز… ${Math.round(stage.progress * 100)}%`
+        : check && !check.ok
+          ? "ما يصلح"
+          : "جهّز الفيديو";
+
   return (
-    <main dir="rtl" className="min-h-dvh bg-[#0b0b10] text-white">
-      <div className="mx-auto max-w-lg px-4 pb-16 pt-8">
-        <header className="mb-6">
-          <p className="text-xs font-semibold tracking-wider text-[#25f4ee]">استوديو الفيديو على جهازك</p>
-          <h1 className="mt-1 text-3xl font-extrabold leading-tight">جودة مقطعك، مثل ما صوّرته.</h1>
-          <p className="mt-2 text-sm leading-relaxed text-white/65">
-            جهّز مقطعك لتيك توك بدون إعادة ترميز: الصورة والصوت يبقون نفسهم بالضبط، ونعدّل رأس الملف بس
-            (البت ريت المعلن وترتيب البيانات). يخلص في ثانية، والفيديو ما يطلع من جهازك.
+    <div className="hd" dir="rtl">
+      <div className="bg" aria-hidden="true">
+        <div className="sweep" />
+      </div>
+
+      <main className="wrap">
+        <header className="head">
+          <div className="reveal" style={{ "--i": 0 } as React.CSSProperties}>
+            <div className="lockup">
+              <div className="logo" aria-hidden="true">
+                HD
+              </div>
+              <h1 className="name">
+                <span className="name-ar">تيك توك HD</span>
+                <span className="name-en">TikTok HD</span>
+              </h1>
+            </div>
+          </div>
+          <h2 className="hero reveal" style={{ "--i": 1 } as React.CSSProperties}>
+            ارفع مقطعك على تيك توك
+            <br />
+            <span>بأعلى جودة</span>
+          </h2>
+          <div className="perks reveal" style={{ "--i": 2 } as React.CSSProperties}>
+            <span className="free">
+              مجاناً <bdi dir="ltr">100%</bdi>
+            </span>
+            <span>حتى 4K</span>
+            <span>60 و120 فريم</span>
+            <span>بدون ضغط</span>
+          </div>
+          <p className="tagline reveal" style={{ "--i": 3 } as React.CSSProperties}>
+            تيك توك يعرض ملفك الأصلي بدون ضغط — من جوالك وبثواني.
           </p>
-          <ol className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
-            {["اختر مقطعك من «الملفات»", "نفحص توافقه", "احفظه وارفعه من المتصفح"].map((t, i) => (
-              <li key={t} className="rounded-xl bg-white/[0.05] p-2">
-                <span className="block text-base font-bold text-white">{i + 1}</span>
-                {t}
-              </li>
-            ))}
-          </ol>
         </header>
 
-        {/* 1. Pick */}
-        <Card>
-          <input
-            ref={inputRef}
-            id="video-file"
-            type="file"
-            accept="video/*,.mov,.mp4"
-            className="hidden"
-            onChange={(e) => {
-              void pickFile(e.target.files?.[0]);
-              e.target.value = "";
-            }}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => inputRef.current?.click()}
-            className="w-full rounded-xl border-2 border-dashed border-white/20 px-4 py-6 text-center transition active:scale-[0.99] disabled:opacity-50"
-          >
-            <span className="block text-base font-semibold">
-              {file ? file.name : "اختر مقطعك"}
-            </span>
-            <span className="mt-1 block text-xs text-white/50">
-              {file ? "اضغط لتغيير المقطع" : "استعراض الملفات"}
-            </span>
-          </button>
-          <p className="mt-2 rounded-lg bg-yellow-400/10 p-2 text-xs leading-relaxed text-yellow-100">
-            اختر من «الملفات»، مو من مكتبة الصور. على الآيفون: افتح المقطع في «الصور» ← مشاركة ←
-            «حفظ في الملفات»، وارجع اختره من هنا. الصور تعطي الصفحة نسخة مضغوطة.
-          </p>
-
-          {stage.kind === "reading" && (
-            <p className="mt-3 text-center text-sm text-white/60">نفحص المقطع…</p>
-          )}
-
-          {info && (
+        {/* Tool */}
+        <section className="card arc reveal" style={{ "--i": 4 } as React.CSSProperties}>
+          {!file ? (
             <>
-              <dl className="mt-4 grid grid-cols-2 gap-2 text-sm">
-                <Info label="الدقة" value={`${info.width}×${info.height}`} />
-                <Info label="الإطارات" value={`${Math.round(info.fps)} fps`} />
-                <Info label="الألوان" value={info.hdr ? "HDR" : "SDR"} />
-                <Info label="الحجم" value={formatBytes(info.size)} />
-              </dl>
-              {info.size > 500 * 1024 ** 2 && (
-                <p className="mt-2 text-xs text-yellow-200">
-                  الملف كبير نسبيًا للجوال. خلّ الشاشة مفتوحة، وتأكد إن عندك مساحة كافية.
-                </p>
+              <label className="drop">
+                <input
+                  type="file"
+                  accept="video/mp4,video/quicktime,video/*"
+                  onChange={(e) => {
+                    void pickFile(e.target.files?.[0]);
+                    e.target.value = "";
+                  }}
+                />
+                <div className="badge">
+                  <UploadIcon />
+                </div>
+                <b>اختر الفيديو من جوالك</b>
+                <span>MP4 أو MOV · 60 أو 120 فريم ثابت</span>
+              </label>
+              <div className="plat">
+                <InfoIcon />
+                <span>
+                  {os === "ios" ? (
+                    <>
+                      <b>آيفون:</b> اختر الفيديو من <b>تصفح ← الملفات</b> مو من مكتبة الصور — المكتبة تحوّله
+                      لـ30 فريم قبل ما يوصل.
+                    </>
+                  ) : os === "android" ? (
+                    <>
+                      <b>أندرويد:</b> اختر الفيديو من المعرض أو الملفات مباشرة.
+                    </>
+                  ) : (
+                    <>
+                      افتح الصفحة من <b>جوالك</b> — كل الخطوات مصممة للجوال. على الآيفون اختر الفيديو من
+                      «الملفات».
+                    </>
+                  )}
+                </span>
+              </div>
+            </>
+          ) : stage.kind !== "done" ? (
+            <>
+              <div className="file">
+                <div className="badge" style={{ width: 40, height: 40 }}>
+                  <FilmIcon />
+                </div>
+                <div className="nm">
+                  <b>{file.name}</b>
+                  <span>{formatBytes(file.size)}</span>
+                </div>
+                <button className="x" type="button" aria-label="إزالة الفيديو" onClick={reset} disabled={busy}>
+                  ×
+                </button>
+              </div>
+
+              {info && (
+                <div className="stats">
+                  <Stat hl label="الفريمات" value={`${Math.round(info.fps)} fps`} />
+                  <Stat label="الدقة" value={`${info.width}×${info.height}`} />
+                  <Stat label="الكوديك" value={codecName(info.codec)} />
+                  <Stat label="المدة" value={formatDuration(info.duration)} />
+                  <Stat label="البت ريت" value={`${(info.bitrate / 1e6).toFixed(1)} Mb/s`} />
+                  <Stat label="عدد الفريمات" value={String(Math.round(info.duration * info.fps))} />
+                </div>
+              )}
+
+              {stage.kind === "error" ? (
+                <div className="note bad">{stage.message}</div>
+              ) : (
+                check?.notes.map((n) => (
+                  <div key={n.text} className={`note ${n.type}`}>
+                    {n.text}
+                  </div>
+                ))
+              )}
+
+              {info && (needs1080(info) || to1080) && (
+                <label className={`opt ${to1080 ? "on" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={to1080}
+                    disabled={busy || !canMakeLight()}
+                    onChange={(e) => setTo1080(e.target.checked)}
+                  />
+                  <span className="sw" aria-hidden="true" />
+                  <span className="tx">
+                    <b>تحويل إلى 1080p</b>
+                    <small>
+                      {canMakeLight()
+                        ? "ينصح فيه للفيديو 4K أو الثقيل — يمنع التقطيع في تيك توك ويبقى بجودة عالية"
+                        : "المتصفح هذا ما يدعم التحويل — صدّره 1080p من CapCut"}
+                    </small>
+                  </span>
+                </label>
+              )}
+
+              {smoothOk && (
+                <div className="modes">
+                  <button
+                    type="button"
+                    className={`mode ${mode === "hq" ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => setMode("hq")}
+                  >
+                    <b>جودة عالية</b>
+                    <span>الأفضل · المدة طبيعية · بدون ضغط</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode ${mode === "smooth" ? "on" : ""}`}
+                    disabled={busy}
+                    onClick={() => setMode("smooth")}
+                  >
+                    <b>نعومة {Math.round(info!.fps / 10) * 10}</b>
+                    <span>كل الفريمات · المدة تحت تطلع ×{div}</span>
+                  </button>
+                </div>
+              )}
+
+              {stage.kind === "working" ? (
+                <button className="btn ghost" type="button" onClick={() => jobRef.current?.cancel()}>
+                  إلغاء
+                </button>
+              ) : null}
+              <button
+                className="btn pri"
+                type="button"
+                disabled={!info || busy || !check?.ok}
+                onClick={() => void start()}
+              >
+                <SparkIcon />
+                <span>{goText}</span>
+              </button>
+              {stage.kind === "working" && (
+                <div className="bar">
+                  <i style={{ width: `${Math.round(stage.progress * 100)}%` }} />
+                </div>
               )}
             </>
-          )}
-        </Card>
-
-        {/* 2. Output */}
-        <Card>
-          <h2 className="mb-3 font-bold">جهّز الفيديو</h2>
-          <div
-            className={`rounded-xl border p-3 ${
-              !light ? "border-[#25f4ee] bg-[#25f4ee]/10" : "border-white/10 opacity-60"
-            }`}
-          >
-            <p className="flex items-center gap-2 font-bold">
-              الجودة القصوى
-              <span className="rounded bg-[#25f4ee] px-1.5 py-0.5 text-[10px] text-black">الخيار الرئيسي</span>
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-white/65">
-              يبقي الفيديو والصوت الأصليين بدون أي إعادة ترميز (نفس عدد الفريمات والمدة)، ويعدّل رأس الملف
-              بس: يثبّت البت ريت المعلن، ويقدّم بيانات المقطع لأول الملف، ويستبدل آخر أجزاء صغيرة من الصوت
-              (أقل من عُشر ثانية). يحتاج مقطع H.264 أو HEVC فيه صوت. الأفضل: H.264، 1080p، 60 فريم.
-            </p>
-            <p
-              className={`mt-2 text-xs font-semibold ${
-                !info ? "text-white/45" : eligibility?.ok ? "text-[#25f4ee]" : "text-[#ff8da1]"
-              }`}
-            >
-              {!info
-                ? "اختر فيديو لنعرف هل يناسب الجودة القصوى."
-                : eligibility?.ok
-                  ? "✓ المقطع متوافق"
-                  : `✕ ${(eligibility as { reason: string }).reason}`}
-            </p>
-            {info && eligibility?.ok && maxAdvice(info).length > 0 && (
-              <ul className="mt-2 list-disc space-y-1 pr-4 text-xs leading-relaxed text-yellow-100">
-                {maxAdvice(info).map((a) => (
-                  <li key={a}>{a}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className="mt-2 grid gap-2">
-            <Toggle
-              id="light"
-              checked={light}
-              disabled={busy || !lightSupported}
-              onChange={setLight}
-              title="نسخة أخف"
-              hint={
-                lightSupported
-                  ? "لمقاطع 4K أو الثقيلة جدًا: يحوّلها H.264 بدقة 1080p (10 Mb/s لـ60 فريم)، وبعدها نفس تعديل الرأس. أبطأ لأنه يعيد الترميز."
-                  : "المتصفح هذا ما يدعم الضغط."
-              }
-            />
-            <Toggle
-              id="mute"
-              checked={mute && light}
-              disabled={busy || !light}
-              onChange={setMute}
-              title="نسخة بلا صوت"
-              hint="للنسخة الأخف بس. الجودة القصوى تحتاج مسار الصوت."
-            />
-          </div>
-
-          {stage.kind === "working" ? (
-            <div className="mt-4">
-              <div className="h-3 overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full rounded-full bg-gradient-to-l from-[#25f4ee] to-[#fe2c55] transition-[width]"
-                  style={{ width: `${Math.round(stage.progress * 100)}%` }}
-                />
-              </div>
-              <div className="mt-2 flex justify-between text-sm text-white/70">
-                <span>
-                  {`${Math.round(stage.progress * 100)}%`}
-                </span>
-                <span>
-                  {formatDuration((now - stage.startedAt) / 1000)}
-                  {stage.phase === "encoding" &&
-                    stage.progress > 0.02 &&
-                    ` · باقي تقريبًا ${formatDuration(((now - stage.startedAt) / 1000) * (1 / stage.progress - 1))}`}
-                </span>
-              </div>
-              <p className="mt-2 text-xs text-white/50">
-                لا تحدّث الصفحة، وخلّ الشاشة مفتوحة. الجوال ممكن يوقف المعالجة إذا قفلت الشاشة أو بدّلت
-                التطبيق.
-              </p>
-              <button
-                type="button"
-                onClick={() => jobRef.current?.cancel()}
-                className="mt-3 w-full rounded-xl border border-white/20 py-3 text-sm"
-              >
-                إلغاء
-              </button>
-            </div>
           ) : (
-            <button
-              type="button"
-              disabled={!canStart}
-              onClick={() => void start()}
-              className="mt-4 w-full rounded-xl bg-gradient-to-l from-[#25f4ee] to-[#fe2c55] py-4 text-lg font-bold text-black transition active:scale-[0.99] disabled:opacity-40"
-            >
-              {light ? "اضغط النسخة الأخف" : "إنتاج الجودة القصوى"}
-            </button>
-          )}
-          {stage.kind === "error" && (
-            <p className="mt-3 rounded-lg bg-[#fe2c55]/15 p-3 text-sm text-[#ff8da1]">{stage.message}</p>
-          )}
-        </Card>
-
-        {/* 3. Result */}
-        {stage.kind === "done" && (
-          <Card className="border-[#25f4ee]/40">
-            <h2 className="mb-3 font-bold">✓ مقطعك جاهز للحفظ</h2>
-
-            <video src={stage.url} controls playsInline className="max-h-[60vh] w-full rounded-xl bg-black" />
-            <div className="mt-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2 text-center text-xs">
-              <div className="rounded-lg bg-white/5 p-2">
-                <p className="text-white/50">قبل</p>
-                <p dir="ltr">
-                  {stage.info.width}×{stage.info.height} · {Math.round(stage.info.fps)}fps
-                </p>
-                <p>
-                  {codecName(stage.info.codec)} · {formatBytes(stage.info.size)}
-                </p>
+            <>
+              <video src={stage.url} controls playsInline muted />
+              <div className="cmp">
+                <div className="col">
+                  <h4>قبل</h4>
+                  <Row label="المدة" value={formatDuration(stage.info.duration)} />
+                  <Row label="الفريمات" value={`${Math.round(stage.info.fps)} fps`} />
+                </div>
+                <ArrowIcon />
+                <div className="col after">
+                  <h4>بعد</h4>
+                  <Row label="المدة" value={formatDuration(stage.result.duration ?? stage.info.duration)} />
+                  <Row
+                    label={stage.result.video === "light" ? "الدقة" : "الفريمات"}
+                    value={
+                      stage.result.video === "light"
+                        ? `${stage.result.width}×${stage.result.height}`
+                        : `${Math.round(stage.info.fps)} fps`
+                    }
+                  />
+                </div>
               </div>
-              <span className="text-white/40">←</span>
-              <div className="rounded-lg bg-[#25f4ee]/10 p-2">
-                <p className="text-white/50">بعد</p>
-                <p dir="ltr">
-                  {stage.result.width}×{stage.result.height} · {Math.round(stage.result.fps)}fps
-                </p>
-                <p>
-                  {stage.result.codec} · {formatBytes(stage.result.blob.size)}
-                </p>
+              <div className="note ok">
+                جاهز ✓{" "}
+                {mode === "smooth"
+                  ? `كل الفريمات موجودة — المدة تحت تطلع ×${div}.`
+                  : "نفس الصورة والصوت بالضبط، بدون أي ضغط."}
               </div>
-            </div>
-            <div className="mt-4 grid gap-2">
-              {canShareFiles ? (
-                <button
-                  type="button"
-                  onClick={() => void share()}
-                  className="rounded-xl bg-white py-4 text-lg font-bold text-black active:scale-[0.99]"
-                >
-                  احفظ المقطع
-                </button>
-              ) : (
-                <a
-                  href={stage.url}
-                  download={outputName}
-                  className="rounded-xl bg-white py-4 text-center text-lg font-bold text-black"
-                >
-                  احفظ المقطع
-                </a>
-              )}
-              <a href="#upload" className="rounded-xl border border-white/20 py-3 text-center font-semibold">
-                خطوات الرفع إلى تيك توك ↓
-              </a>
-            </div>
-            <p className="mt-3 text-xs leading-relaxed text-white/55">
-              على الآيفون اختر «حفظ في الملفات» من قائمة المشاركة. افتح الملف المحفوظ وتأكد من المدة والصورة
-              والصوت قبل الرفع، واحتفظ بنسختك الأصلية.
-            </p>
-          </Card>
-        )}
-
-        {/* Upload guide */}
-        <Card>
-          <h2 id="upload" className="mb-1 scroll-mt-4 font-bold">
-            ارفع مقطعك إلى تيك توك
-          </h2>
-          <p className="mb-3 text-xs leading-relaxed text-white/60">
-            لا تشاركه لتطبيق تيك توك: التطبيق يضغط الفيديو قبل الرفع. ارفعه يدويًا من المتصفح.
-          </p>
-          <div className="mb-3 grid grid-cols-3 gap-1 rounded-xl bg-white/5 p-1 text-sm" role="tablist">
-            {(
-              [
-                ["iphone", "آيفون"],
-                ["android", "أندرويد"],
-                ["computer", "كمبيوتر"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={device === id}
-                onClick={() => setDevice(id)}
-                className={`rounded-lg py-2 ${device === id ? "bg-white font-bold text-black" : "text-white/70"}`}
-              >
-                {label}
+              <button className="btn pri" type="button" onClick={() => void save()}>
+                <SaveIcon />
+                <span>1 · احفظ الفيديو</span>
               </button>
-            ))}
+              <p className="hint">
+                {os === "ios" ? "من القائمة اختر «حفظ في الملفات»." : "ينحفظ في التنزيلات."}
+              </p>
+              <a className="btn tt" href={UPLOAD_URL} target="_blank" rel="noopener noreferrer">
+                <TikTokIcon />2 · ارفعه على تيك توك
+              </a>
+              <p className="hint">
+                يفتح صفحة الرفع في موقع تيك توك مباشرة. خلّ الخصوصية <b>«الجميع»</b>، ولا تضيف صوت أو تقص من تيك
+                توك. إذا فتح التطبيق بدلها:{" "}
+                <button className="lnk" type="button" onClick={() => void copyUrl()}>
+                  انسخ الرابط
+                </button>{" "}
+                والصقه في المتصفح.
+              </p>
+              <button className="btn ghost" type="button" onClick={reset}>
+                تجهيز فيديو ثاني
+              </button>
+            </>
+          )}
+        </section>
+
+        {/* Steps */}
+        <section className="card reveal" style={{ "--i": 5 } as React.CSSProperties}>
+          <div className="card-h">
+            <div className="badge">
+              <ListIcon />
+            </div>
+            <div>
+              <h2>الطريقة من جوالك</h2>
+              <p>5 خطوات وخلصت</p>
+            </div>
           </div>
-          <ol className="list-decimal space-y-2 ps-5 text-sm leading-relaxed text-white/80">
-            {device === "iphone" && (
-              <>
-                <li>احفظ المقطع: «مشاركة» ← «حفظ في الملفات».</li>
-                <li>
-                  افتح TikTok Studio في Safari، واضغط «aA» بجانب العنوان ← «طلب موقع ويب سطح المكتب».
-                </li>
-                <li>سجّل دخولك، واختر الملف من «الملفات».</li>
-              </>
-            )}
-            {device === "android" && (
-              <>
-                <li>احفظ المقطع، وتلقاه في «التنزيلات».</li>
-                <li>افتح TikTok Studio في Chrome، واضغط ⋮ ← فعّل «موقع سطح المكتب».</li>
-                <li>سجّل دخولك، واختر الملف من التنزيلات.</li>
-              </>
-            )}
-            {device === "computer" && (
-              <>
-                <li>احفظ المقطع وافتحه في مشغّل فيديو للتأكد منه.</li>
-                <li>افتح TikTok Studio في المتصفح وسجّل دخولك.</li>
-                <li>اسحب الملف إلى خانة الرفع.</li>
-              </>
-            )}
-            <li>خلّ «من يمكنه المشاهدة» على «الجميع».</li>
-            <li>انشر مباشرة بدون ما تضيف صوت أو مؤثرات داخل تيك توك. تعديل الوصف عادي.</li>
+          <ol className="steps">
+            <Step n={1} title="صدّر 60 فريم وفيه صوت">
+              من الكاميرا أو CapCut، بصيغة <b>H.264</b>.
+            </Step>
+            <Step n={2} title="اختر الفيديو هنا">
+              {os === "ios" ? (
+                <>
+                  من <b>تصفح ← الملفات</b>. احفظه هناك أول: الصور ← مشاركة ← حفظ في الملفات.
+                </>
+              ) : os === "android" ? (
+                "من المعرض أو الملفات."
+              ) : (
+                "من جوالك (الآيفون: من «الملفات»)."
+              )}
+            </Step>
+            <Step n={3} title="جهّزه" auto>
+              ضغطة وحدة وخلال ثواني.
+            </Step>
+            <Step n={4} title="احفظه">
+              {os === "ios" ? (
+                <>
+                  اختر <b>حفظ في الملفات</b>.
+                </>
+              ) : (
+                <>
+                  ينحفظ في <b>التنزيلات</b>.
+                </>
+              )}
+            </Step>
+            <Step n={5} title="ارفعه على تيك توك">
+              زر «ارفعه على تيك توك» يفتح صفحة الرفع. اختر الملف، خلّ الخصوصية <b>«الجميع»</b>، وانشره زي ما هو —
+              لا تضيف صوت ولا تقص من تيك توك، أي تعديل هناك يرجّع الضغط.
+            </Step>
           </ol>
-          <a
-            href="https://www.tiktok.com/tiktokstudio/upload"
-            target="_blank"
-            rel="noreferrer"
-            className="mt-4 block rounded-xl bg-[#fe2c55] py-3 text-center font-bold"
-          >
-            فتح TikTok Studio ↗
-          </a>
-          <p className="mt-3 text-[11px] leading-relaxed text-white/45">
-            إكمال الرفع ما يضمن الدقة اللي بيعرضها تيك توك للمشاهدين، لأن تيك توك يعالج المقطع بعد الرفع.
-            ترتيب الملف مثل ملفات الآيفون طريقة غير رسمية، وتيك توك ممكن يغيّر طريقة معالجته في أي وقت.
-          </p>
-        </Card>
+        </section>
 
-        {/* Troubleshooting */}
-        <Card>
-          <h2 className="mb-2 font-bold">مشاكل شائعة</h2>
-          <div className="divide-y divide-white/10 text-sm">
-            <Faq q="الملف ما يشتغل أو مدته غلط">
-              افتح الملف المحفوظ وتأكد من مدته وصورته. إذا فيه مشكلة لا ترفعه، وجرّب مرة ثانية من المقطع الأصلي.
-            </Faq>
-            <Faq q="الملف 4K بس تيك توك ما يعرض 4K">
-              الجودة القصوى تحافظ على دقة المصدر، بس اللي يعرضه تيك توك يعتمد على معالجته بعد الرفع. تأكد إنك
-              رفعت من المتصفح بدون مؤثرات أو صوت مضاف.
-            </Faq>
-            <Faq q="ألوان HDR تغيّرت">
-              الجودة القصوى ترمّز الفيديو بنفس معلومات الألوان. قارن المصدر والناتج على نفس
-              الشاشة ونفس المشغّل.
-            </Faq>
-            <Faq q="المعالجة بطيئة أو النسبة واقفة">
-              خلّ المتصفح قدام والشاشة مفتوحة، وأغلق التبويبات الثانية، وجرّب مقطعًا أقصر.
-            </Faq>
-            <Faq q="ما ألقى الفيديو في الصور">
-              من «مشاركة» اختر «حفظ في الملفات»، وبعدها افتح تطبيق «الملفات» وروح للمجلد اللي اخترته.
-            </Faq>
-          </div>
-        </Card>
+        {/* FAQ */}
+        <section className="card reveal" style={{ "--i": 6 } as React.CSSProperties}>
+          <details>
+            <summary>صورته 60 والأداة تقول 30!</summary>
+            <p>
+              على الآيفون لا تختاره من مكتبة الصور مباشرة — المكتبة تحوّله لـ30. من تطبيق الصور: مشاركة ←{" "}
+              <b>حفظ في الملفات</b>، واختره هنا من «تصفح». وبعد التجهيز ارفعه من موقع تيك توك اللي يوديك له زر
+              «ارفعه على تيك توك».
+            </p>
+          </details>
+          <details>
+            <summary>ليش لازم يكون فيه صوت؟</summary>
+            <p>
+              التعديل يكون على نهاية الصوت، وهو اللي يخلي تيك توك يعرض ملفك الأصلي. بدون صوت ما يشتغل — صدّره من
+              CapCut مع أي صوت ولو خفيف.
+            </p>
+          </details>
+          <details>
+            <summary>هل المقطع ينرفع لسيرفر؟</summary>
+            <p>لا. التجهيز كله يصير داخل جوالك، والمقطع ما ينرفع لأي سيرفر — يروح من جوالك لتيك توك مباشرة.</p>
+          </details>
+          <details>
+            <summary>هل الخدمة مجانية؟</summary>
+            <p>إي، مجانية — بدون اشتراك وبدون تسجيل.</p>
+          </details>
+          <details>
+            <summary>وش الفرق بين الوضعين؟</summary>
+            <p>
+              <b>جودة عالية</b>: الأفضل — تيك توك يعرض ملفك الأصلي بدون ضغط. الموصى به. <b>نعومة</b>: يظهر لمقاطع
+              60 فريم وأكثر، يحفظ كل الفريمات على الجوال، بس المدة تحت تطلع أطول ويطلع بطيء على الكمبيوتر.
+            </p>
+          </details>
+        </section>
 
-        <p className="text-center text-[11px] text-white/40">
-          المعالجة كلها على جهازك. الفيديو ما يترفع لأي خادم.
-        </p>
+        <footer className="foot reveal" style={{ "--i": 7 } as React.CSSProperties}>
+          <p>تيك توك HD · {new Date().getFullYear()}</p>
+        </footer>
+      </main>
+      <div className={`toast ${toast ? "show" : ""}`} role="status">
+        {toast}
       </div>
-    </main>
-  );
-}
-
-function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return (
-    <section className={`mb-4 rounded-2xl border border-white/10 bg-white/[0.04] p-4 ${className}`}>
-      {children}
-    </section>
-  );
-}
-
-function Info({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-lg bg-white/5 p-2">
-      <dt className="text-xs text-white/50">{label}</dt>
-      <dd className="font-semibold" dir="ltr">
-        {value}
-      </dd>
     </div>
   );
 }
 
-function Toggle({
-  id,
-  checked,
-  disabled,
-  onChange,
-  title,
-  hint,
-}: {
-  id: string;
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (v: boolean) => void;
-  title: string;
-  hint: string;
-}) {
+function Stat({ label, value, hl }: { label: string; value: string; hl?: boolean }) {
   return (
-    <label
-      htmlFor={id}
-      className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
-        checked ? "border-[#fe2c55] bg-[#fe2c55]/10" : "border-white/10"
-      } ${disabled ? "opacity-50" : ""}`}
-    >
-      <input
-        id={id}
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.checked)}
-        className="mt-1 h-5 w-5 accent-[#fe2c55]"
-      />
-      <span className="flex-1">
-        <span className="block font-semibold">{title}</span>
-        <span className="block text-xs leading-relaxed text-white/55">{hint}</span>
-      </span>
-    </label>
+    <div className={`st ${hl ? "hl" : ""}`}>
+      <span>{label}</span>
+      <b>{value}</b>
+    </div>
   );
 }
 
-function Faq({ q, children }: { q: string; children: React.ReactNode }) {
+function Row({ label, value }: { label: string; value: string }) {
   return (
-    <details className="py-2">
-      <summary className="cursor-pointer font-semibold">{q}</summary>
-      <p className="mt-1 text-xs leading-relaxed text-white/65">{children}</p>
-    </details>
+    <div className="r">
+      <span>{label}</span>
+      <b>{value}</b>
+    </div>
   );
 }
+
+function Step({ n, title, auto, children }: { n: number; title: string; auto?: boolean; children: React.ReactNode }) {
+  return (
+    <li className={`step ${auto ? "auto" : ""}`} style={{ "--i": n - 1 } as React.CSSProperties}>
+      <span className="badge">{n}</span>
+      <div>
+        <h3>
+          {title}
+          {auto && <span className="who">تلقائي</span>}
+        </h3>
+        <p>{children}</p>
+      </div>
+    </li>
+  );
+}
+
+const svg = {
+  viewBox: "0 0 24 24",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.8,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+};
+const UploadIcon = () => (
+  <svg {...svg}>
+    <path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" />
+  </svg>
+);
+const InfoIcon = () => (
+  <svg {...svg}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 8v5M12 16h.01" />
+  </svg>
+);
+const FilmIcon = () => (
+  <svg {...svg}>
+    <rect x="3" y="5" width="18" height="14" rx="2" />
+    <path d="M10 9l5 3-5 3z" />
+  </svg>
+);
+const SparkIcon = () => (
+  <svg {...svg}>
+    <path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6" />
+  </svg>
+);
+const SaveIcon = () => (
+  <svg {...svg}>
+    <path d="M12 4v12M7 11l5 5 5-5M4 20h16" />
+  </svg>
+);
+const ArrowIcon = () => (
+  <svg {...svg}>
+    <path d="M19 12H5M11 6l-6 6 6 6" />
+  </svg>
+);
+const ListIcon = () => (
+  <svg {...svg}>
+    <path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" />
+  </svg>
+);
+const TikTokIcon = () => (
+  <svg viewBox="0 0 24 24" fill="currentColor">
+    <path d="M16.6 5.8A4.3 4.3 0 0 1 15.5 3h-3.1v12.4a2.6 2.6 0 1 1-1.8-2.5V9.7a5.7 5.7 0 1 0 4.9 5.7V9a7.4 7.4 0 0 0 4.3 1.4V7.3a4.3 4.3 0 0 1-3.2-1.5z" />
+  </svg>
+);
