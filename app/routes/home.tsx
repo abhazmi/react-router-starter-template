@@ -135,23 +135,33 @@ export default function Home() {
   const base = file ? file.name.replace(/\.[^.]+$/, "") : "video";
   const outputName = `${base}_HD${mode === "smooth" ? div * 30 : ""}.mp4`;
 
-  async function save() {
+  // Direct download: Safari (iOS 13+) and Chrome save it to Files/Downloads.
+  function save() {
     if (stage.kind !== "done") return;
-    const f = new File([stage.result.blob], outputName, { type: "video/mp4" });
-    if (navigator.canShare?.({ files: [f] })) {
-      try {
-        await navigator.share({ files: [f] });
-        return;
-      } catch (e) {
-        if ((e as Error).name === "AbortError") return;
-      }
-    }
     const a = document.createElement("a");
     a.href = stage.url;
     a.download = outputName;
+    document.body.appendChild(a);
     a.click();
-    say("انحفظ ✓");
+    a.remove();
+    say(os === "ios" ? "اضغط «تنزيل» ✓" : "انحفظ ✓");
   }
+
+  // Fallback for in-app browsers where downloads don't work.
+  async function share() {
+    if (stage.kind !== "done") return;
+    const f = new File([stage.result.blob], outputName, { type: "video/mp4" });
+    try {
+      await navigator.share({ files: [f] });
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") say("المشاركة ما اشتغلت — استخدم زر الحفظ");
+    }
+  }
+
+  const canShare =
+    typeof navigator !== "undefined" &&
+    typeof navigator.canShare === "function" &&
+    navigator.canShare({ files: [new File([], "x.mp4", { type: "video/mp4" })] });
 
   async function copyUrl() {
     try {
@@ -376,12 +386,23 @@ export default function Home() {
                   ? `كل الفريمات موجودة — المدة تحت تطلع ×${div}.`
                   : "نفس الصورة والصوت بالضبط، بدون أي ضغط."}
               </div>
-              <button className="btn pri" type="button" onClick={() => void save()}>
+              <button className="btn pri" type="button" onClick={save}>
                 <SaveIcon />
                 <span>1 · احفظ الفيديو</span>
               </button>
               <p className="hint">
-                {os === "ios" ? "من القائمة اختر «حفظ في الملفات»." : "ينحفظ في التنزيلات."}
+                {os === "ios"
+                  ? "اضغط «تنزيل»، وتلقاه في تطبيق الملفات ← التنزيلات."
+                  : "ينحفظ في التنزيلات."}
+                {canShare && (
+                  <>
+                    {" "}
+                    ما انحفظ؟{" "}
+                    <button className="lnk" type="button" onClick={() => void share()}>
+                      احفظه عن طريق المشاركة
+                    </button>
+                  </>
+                )}
               </p>
               <a className="btn tt" href={UPLOAD_URL} target="_blank" rel="noopener noreferrer">
                 <TikTokIcon />2 · ارفعه على تيك توك
@@ -433,7 +454,7 @@ export default function Home() {
             <Step n={4} title="احفظه">
               {os === "ios" ? (
                 <>
-                  اختر <b>حفظ في الملفات</b>.
+                  اضغط <b>تنزيل</b>، وينحفظ في <b>الملفات ← التنزيلات</b>.
                 </>
               ) : (
                 <>
