@@ -1,11 +1,10 @@
 // Prepares a video for TikTok in the browser. Two outputs:
 //
-// - "max": the route SHANAB MAX describes for original camera files: the HEVC
-//   picture is copied without re-encoding (resolution, 59.94/60 fps, HDR and
-//   Dolby Vision samples kept), the audio becomes AAC 48 kHz, the MP4 is written
-//   with faststart, and the audio-clone rewrite is applied (see audioclone.ts).
-// - "light": a smaller re-encoded copy (H.264, at most 1080p / 60 fps). It is a
-//   separate option, and is refused if it isn't smaller.
+// - "max": the original picture and sound are kept byte for byte; only the
+//   container header is rewritten (bitrate declarations, a tiny audio tail,
+//   moov first). See hdpatch.ts. Takes a second or two.
+// - "light": for 4K or very heavy files: re-encoded to H.264 at most 1080p
+//   (10 Mb/s at 50-60 fps, 8 Mb/s otherwise), then the same header patch.
 //
 // Nothing is uploaded anywhere; all work happens on the device.
 
@@ -58,22 +57,25 @@ export async function readVideoInfo(file: File): Promise<VideoInfo> {
   }
 }
 
-const RECORD_HINT = "صوّر بكاميرا الآيفون بإعداد «كفاءة عالية» و«60 إطار/ثانية».";
-
-/** Whether the max-quality output can be made from this source (SHANAB's own limits). */
+/** Whether the max-quality (header-only) output can be made from this source. */
 export function maxEligibility(info: VideoInfo): Eligibility {
-  if (info.codec !== "hevc") {
-    return { ok: false, reason: `المقطع ${codecName(info.codec)}، والجودة القصوى تحتاج HEVC أصلي من الكاميرا. ${RECORD_HINT}` };
+  if (info.codec !== "avc" && info.codec !== "hevc") {
+    return { ok: false, reason: `المقطع ${codecName(info.codec)}، والجودة القصوى تحتاج H.264 أو HEVC (MP4/MOV).` };
   }
-  const long = Math.max(info.width, info.height);
-  const short = Math.min(info.width, info.height);
-  if (long > 3840 || short > 2160) return { ok: false, reason: "الدقة أعلى من 4K." };
-  if (info.fps < 59 || info.fps > 61) {
-    return { ok: false, reason: `المقطع ${Math.round(info.fps)} فريم، والجودة القصوى تحتاج 60 فريم. ${RECORD_HINT}` };
-  }
-  if (!info.hasAudio) return { ok: false, reason: "المقطع بدون صوت، والجودة القصوى تحتاج مسار صوت." };
-  if (info.duration > 600) return { ok: false, reason: "المقطع أطول من 10 دقائق. قصّه وجرّب مرة ثانية." };
+  if (!info.hasAudio) return { ok: false, reason: "المقطع بدون صوت، والجودة القصوى تحتاج مسار صوت. أضف صوت أو استخدم «نسخة أخف»." };
   return { ok: true };
+}
+
+/** Advice shown next to an eligible source (not blocking). */
+export function maxAdvice(info: VideoInfo): string[] {
+  const out: string[] = [];
+  const short = Math.min(info.width, info.height);
+  if (short > 1088) out.push("الدقة أعلى من 1080p: تيك توك ممكن يقطّعه. فعّل «نسخة أخف» تحوّله لـ1080p.");
+  else if (info.bitrate > 20e6 && short >= 700) out.push("البت ريت عالي جدًا (فوق 20 Mb/s): ممكن يقطّع في تيك توك. فعّل «نسخة أخف».");
+  if (info.codec === "hevc") out.push("الأفضل H.264: في الآيفون الإعدادات ← الكاميرا ← التنسيقات ← «الأكثر توافقًا».");
+  if (info.bitrate > 0 && info.bitrate < 10e6) out.push("البت ريت أقل من 10 Mb/s: الأفضل تصوّر أو تصدّر بجودة أعلى.");
+  if (info.fps < 50) out.push("المقطع أقل من 60 فريم: صوّر بـ60 فريم لنتيجة أنعم.");
+  return out;
 }
 
 /** Whether this browser can make the re-encoded copy. */
@@ -144,7 +146,7 @@ export function prepareForTikTok(
     const width = even(info.width * scale);
     const height = even(info.height * scale);
     const fps = Math.min(60, Math.round(info.fps) || 30);
-    const quality = new mb.Quality("high");
+    const quality = new mb.Quality(fps >= 50 ? 10_000_000 : 8_000_000);
     const ok = async (c: "avc" | "hevc") => mb.canEncodeVideo(c, { width, height, quality, frameRate: fps });
     let codec: "avc" | "hevc";
     if (await ok("avc")) codec = "avc";
@@ -171,6 +173,7 @@ export function prepareForTikTok(
           fit: "contain",
           frameRate: fps,
           codec,
+          keyFrameInterval: 2,
           quality,
           forceTranscode: true,
           allowTransformationMetadata: false,
@@ -204,8 +207,14 @@ export function prepareForTikTok(
     const buffer = target.buffer;
     if (!buffer) throw new PrepareError("INVALID", "empty output");
     if (buffer.byteLength >= file.size) throw new PrepareError("NOT_SMALLER");
+    let blob = new Blob([buffer], { type: "video/mp4" });
+    if (!opts.mute && info.hasAudio) {
+      const { hdPatch } = await import("./hdpatch");
+      blob = (await hdPatch(blob)).blob;
+    }
+    onProgress(1);
     return {
-      blob: new Blob([buffer], { type: "video/mp4" }),
+      blob,
       width,
       height,
       fps,
@@ -230,65 +239,32 @@ function prepareMax(
   onPhase: (p: Phase) => void,
 ): Job {
   let canceled = false;
-  let conversion: { cancel: () => Promise<void> } | null = null;
   const promise = (async (): Promise<Result> => {
     const e = maxEligibility(info);
     if (!e.ok) throw new PrepareError("NOT_ELIGIBLE", e.reason);
-    const mb = await import("mediabunny");
-    if (!(await mb.canEncodeAudio("aac", { sampleRate: 48000, numberOfChannels: 2 }))) {
-      const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
-      registerAacEncoder();
+    const { hdPatch, isHdPatched } = await import("./hdpatch");
+    if (await isHdPatched(file)) {
+      throw new PrepareError("NOT_ELIGIBLE", "هذا المقطع متعدّل من قبل. اختر الملف الأصلي.");
     }
     if (canceled) throw new PrepareError("CANCELED");
     onPhase("encoding");
+    onProgress(0.3);
+    const { blob } = await hdPatch(file);
+    if (canceled) throw new PrepareError("CANCELED");
 
-    const input = new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
-    const target = new mb.BufferTarget();
-    const output = new mb.Output({ format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }), target });
-    try {
-      const conv = await mb.Conversion.init({
-        input,
-        output,
-        tracks: "primary",
-        video: {}, // copied: no re-encode
-        audio: {
-          codec: "aac",
-          sampleRate: 48000,
-          numberOfChannels: 2,
-          quality: new mb.Quality({ bitrate: 256_000 }),
-          forceTranscode: true,
-        },
-        tags: {},
-        showWarnings: false,
-      });
-      conversion = conv;
-      if (!conv.isValid) {
-        throw new PrepareError("INVALID", conv.discardedTracks.map((t) => t.reason).join(", "));
-      }
-      if (canceled) {
-        await conv.cancel();
-        throw new PrepareError("CANCELED");
-      }
-      conv.onProgress = (p) => onProgress(p * 0.95);
-      await conv.execute();
-    } catch (err) {
-      if (err instanceof mb.ConversionCanceledError || canceled) throw new PrepareError("CANCELED");
-      throw err;
-    } finally {
-      input.dispose();
+    // Verify: same frames, same duration, still decodable.
+    onProgress(0.7);
+    const after = await readVideoInfo(new File([blob], "out.mp4", { type: "video/mp4" }));
+    if (Math.abs(after.duration - info.duration) > 0.1 || Math.abs(after.fps - info.fps) > 0.5 || !after.hasAudio) {
+      throw new PrepareError("INVALID", `verify: ${after.duration}/${info.duration} ${after.fps}/${info.fps}`);
     }
-
-    const buffer = target.buffer;
-    if (!buffer) throw new PrepareError("INVALID", "empty output");
-    const { applyAudioClone } = await import("./audioclone");
-    const { bytes } = applyAudioClone(new Uint8Array(buffer));
     onProgress(1);
     return {
-      blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "video/mp4" }),
+      blob,
       width: info.width,
       height: info.height,
       fps: exactFps(info.fps),
-      codec: "HEVC (نسخ بدون إعادة ترميز)",
+      codec: `${codecName(info.codec)} (الأصل بدون إعادة ترميز)`,
       video: "copy",
     };
   })();
@@ -296,7 +272,6 @@ function prepareMax(
     promise,
     cancel: () => {
       canceled = true;
-      void conversion?.cancel();
     },
   };
 }

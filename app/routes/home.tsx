@@ -6,6 +6,7 @@ import {
   codecName,
   formatBytes,
   formatDuration,
+  maxAdvice,
   maxEligibility,
   prepareForTikTok,
   readVideoInfo,
@@ -21,7 +22,7 @@ export function meta({}: Route.MetaArgs) {
     {
       name: "description",
       content:
-        "جهّز مقطعك لتيك توك من المتصفح بدون إعادة ترميز: نفس الدقة والفريمات وألوان HDR. كل المعالجة على جهازك.",
+        "جهّز مقطعك لتيك توك من المتصفح بدون إعادة ترميز: نفس الصورة والصوت بالضبط، ويتعدّل رأس الملف بس. كل المعالجة على جهازك.",
     },
     { name: "theme-color", content: "#0b0b10" },
   ];
@@ -158,8 +159,8 @@ export default function Home() {
           <p className="text-xs font-semibold tracking-wider text-[#25f4ee]">استوديو الفيديو على جهازك</p>
           <h1 className="mt-1 text-3xl font-extrabold leading-tight">جودة مقطعك، مثل ما صوّرته.</h1>
           <p className="mt-2 text-sm leading-relaxed text-white/65">
-            جهّز مقطع كاميرا الآيفون لتيك توك بدون إعادة ترميز: نفس الصورة بالضبط (لين 4K و60 فريم وHDR)،
-            بملف مجهّز للرفع. يخلص في ثواني، والفيديو ما يطلع من جهازك.
+            جهّز مقطعك لتيك توك بدون إعادة ترميز: الصورة والصوت يبقون نفسهم بالضبط، ونعدّل رأس الملف بس
+            (البت ريت المعلن وترتيب البيانات). يخلص في ثانية، والفيديو ما يطلع من جهازك.
           </p>
           <ol className="mt-4 grid grid-cols-3 gap-2 text-center text-xs text-white/70">
             {["اختر مقطعك من «الملفات»", "نفحص توافقه", "احفظه وارفعه من المتصفح"].map((t, i) => (
@@ -236,9 +237,9 @@ export default function Home() {
               <span className="rounded bg-[#25f4ee] px-1.5 py-0.5 text-[10px] text-black">الخيار الرئيسي</span>
             </p>
             <p className="mt-1 text-xs leading-relaxed text-white/65">
-              ينسخ صورة HEVC الأصلية بدون أي إعادة ترميز (يحافظ على الدقة و60 فريم وHDR)، ويجهّز الصوت AAC
-              48 kHz بمسارين داخل ملف MP4، مثل مسار شنب. يحتاج مقطع أصلي من كاميرا الآيفون بإعداد «كفاءة
-              عالية» و«60 إطار/ثانية» (الإعدادات ← الكاميرا).
+              يبقي الفيديو والصوت الأصليين بدون أي إعادة ترميز (نفس عدد الفريمات والمدة)، ويعدّل رأس الملف
+              بس: يثبّت البت ريت المعلن، ويقدّم بيانات المقطع لأول الملف، ويستبدل آخر أجزاء صغيرة من الصوت
+              (أقل من عُشر ثانية). يحتاج مقطع H.264 أو HEVC فيه صوت. الأفضل: H.264، 1080p، 60 فريم.
             </p>
             <p
               className={`mt-2 text-xs font-semibold ${
@@ -251,6 +252,13 @@ export default function Home() {
                   ? "✓ المقطع متوافق"
                   : `✕ ${(eligibility as { reason: string }).reason}`}
             </p>
+            {info && eligibility?.ok && maxAdvice(info).length > 0 && (
+              <ul className="mt-2 list-disc space-y-1 pr-4 text-xs leading-relaxed text-yellow-100">
+                {maxAdvice(info).map((a) => (
+                  <li key={a}>{a}</li>
+                ))}
+              </ul>
+            )}
           </div>
 
           <div className="mt-2 grid gap-2">
@@ -262,7 +270,7 @@ export default function Home() {
               title="نسخة أخف"
               hint={
                 lightSupported
-                  ? "نسخة أصغر بجودة عالية قدر الإمكان (H.264، لين 1080p). خيار مستقل عن الجودة القصوى، وأوقفه للرجوع لها."
+                  ? "لمقاطع 4K أو الثقيلة جدًا: يحوّلها H.264 بدقة 1080p (10 Mb/s لـ60 فريم)، وبعدها نفس تعديل الرأس. أبطأ لأنه يعيد الترميز."
                   : "المتصفح هذا ما يدعم الضغط."
               }
             />
